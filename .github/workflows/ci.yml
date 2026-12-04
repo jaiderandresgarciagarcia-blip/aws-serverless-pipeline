@@ -17,3 +17,17 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - run: pytest -q
+
+  terraform:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        env: [dev, qa, prod]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.17"
+      - run: terraform fmt -check -recursive
+      - run: terraform -chdir=envs/${{ matrix.env }} init -backend=false
+      - run: terraform -chdir=envs/${{ matrix.env }} validate
