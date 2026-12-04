@@ -1,0 +1,134 @@
+{
+  "Comment": "Procesa los Parquet de incoming/: Glue limpia, Athena carga a Iceberg y el archivo pasa a processed/.",
+  "StartAt": "ListPending",
+  "States": {
+    "ListPending": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${list_pending_arn}",
+        "Payload.$": "$"
+      },
+      "OutputPath": "$.Payload",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "ProcessFiles"
+    },
+    "ProcessFiles": {
+      "Type": "Map",
+      "ItemsPath": "$.keys",
+      "MaxConcurrency": 1,
+      "ItemSelector": {
+        "key.$": "$$.Map.Item.Value"
+      },
+      "ItemProcessor": {
+        "ProcessorConfig": {
+          "Mode": "INLINE"
+        },
+        "StartAt": "CleanWithGlue",
+        "States": {
+          "CleanWithGlue": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::glue:startJobRun.sync",
+            "Parameters": {
+              "JobName": "${glue_job}",
+              "Arguments": {
+                "--key.$": "$.key"
+              }
+            },
+            "ResultPath": null,
+            "Retry": [
+              {
+                "ErrorEquals": ["Glue.ConcurrentRunsExceededException", "Glue.AWSGlueException"],
+                "IntervalSeconds": 30,
+                "MaxAttempts": 3,
+                "BackoffRate": 2
+              }
+            ],
+            "Catch": [
+              {
+                "ErrorEquals": ["States.ALL"],
+                "ResultPath": "$.error",
+                "Next": "MoveToRejected"
+              }
+            ],
+            "Next": "LoadToIceberg"
+          },
+          "LoadToIceberg": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::athena:startQueryExecution.sync",
+            "Parameters": {
+              "QueryString": "INSERT INTO trips SELECT * FROM curated_trips",
+              "WorkGroup": "${workgroup}",
+              "QueryExecutionContext": {
+                "Database": "${database}"
+              }
+            },
+            "ResultPath": null,
+            "Retry": [
+              {
+                "ErrorEquals": ["Athena.TooManyRequestsException", "States.TaskFailed"],
+                "IntervalSeconds": 10,
+                "MaxAttempts": 2,
+                "BackoffRate": 2
+              }
+            ],
+            "Next": "CopyToProcessed"
+          },
+          "CopyToProcessed": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::aws-sdk:s3:copyObject",
+            "Parameters": {
+              "Bucket": "${raw_bucket}",
+              "CopySource.$": "States.Format('${raw_bucket}/{}', $.key)",
+              "Key.$": "States.Format('processed/{}', States.ArrayGetItem(States.StringSplit($.key, '/'), 1))"
+            },
+            "ResultPath": null,
+            "Next": "DeleteIncoming"
+          },
+          "DeleteIncoming": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::aws-sdk:s3:deleteObject",
+            "Parameters": {
+              "Bucket": "${raw_bucket}",
+              "Key.$": "$.key"
+            },
+            "End": true
+          },
+          "MoveToRejected": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::aws-sdk:s3:copyObject",
+            "Parameters": {
+              "Bucket": "${raw_bucket}",
+              "CopySource.$": "States.Format('${raw_bucket}/{}', $.key)",
+              "Key.$": "States.Format('rejected/{}', States.ArrayGetItem(States.StringSplit($.key, '/'), 1))"
+            },
+            "ResultPath": null,
+            "Next": "DeleteRejected"
+          },
+          "DeleteRejected": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::aws-sdk:s3:deleteObject",
+            "Parameters": {
+              "Bucket": "${raw_bucket}",
+              "Key.$": "$.key"
+            },
+            "ResultPath": null,
+            "Next": "FileRejected"
+          },
+          "FileRejected": {
+            "Type": "Fail",
+            "Error": "FileRejected",
+            "Cause": "Glue no pudo limpiar el archivo; quedó en rejected/."
+          }
+        }
+      },
+      "End": true
+    }
+  }
+}
